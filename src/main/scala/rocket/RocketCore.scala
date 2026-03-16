@@ -58,7 +58,10 @@ case class RocketCoreParams(
   haveCease: Boolean = true, // non-standard CEASE instruction
   haveSimTimeout: Boolean = true, // add plusarg for simulation timeout
   vector: Option[RocketCoreVectorParams] = None,
-  enableTraceCoreIngress: Boolean = false
+  enableTraceCoreIngress: Boolean = false,
+  useBackupALU: Boolean = false, // Enable redundant cold-spare ALU
+  useBackupMulDiv: Boolean = false, // Enable redundant cold-spare MulDiv
+  useRoCCFaultIntercept: Boolean = false // Transparently redirect faulty ALU/MUL/DIV ops to shared RoCC bank
 ) extends CoreParams {
   val lgPauseCycles = 5
   val haveFSDirty = false
@@ -100,6 +103,22 @@ class RocketCustomCSRs(implicit p: Parameters) extends CustomCSRs with HasRocket
     rocketParams.branchPredictionModeCSR.option(CustomCSR(bpmCSRId, BigInt(1), Some(BigInt(0))))
   }
 
+  // Redundancy control CSR (custom machine-mode CSR at 0x7C0)
+  // Bit 0: 0 = use primary ALU, 1 = use backup ALU
+  // Bit 1: 0 = use primary MulDiv, 1 = use backup MulDiv
+  def redundancyCSR = {
+    val hasAnyBackup = rocketParams.useBackupALU || rocketParams.useBackupMulDiv
+    if (hasAnyBackup) {
+      val mask = BigInt(
+        rocketParams.useBackupALU.toInt << 0 |
+        rocketParams.useBackupMulDiv.toInt << 1
+      )
+      Some(CustomCSR(0x7C0, mask, Some(BigInt(0))))
+    } else {
+      None
+    }
+  }
+
   private def haveDCache = tileParams.dcache.get.scratch.isEmpty
 
   override def chickenCSR = {
@@ -123,7 +142,7 @@ class RocketCustomCSRs(implicit p: Parameters) extends CustomCSRs with HasRocket
   // mimpid encodes a release version in the form of a BCD-encoded datestamp.
   def mimpid = CustomCSR.constant(CSRs.mimpid, BigInt(rocketParams.mimpid))
 
-  override def decls = super.decls :+ marchid :+ mvendorid :+ mimpid
+  override def decls = (super.decls :+ marchid :+ mvendorid :+ mimpid) ++ redundancyCSR.toSeq
 }
 
 class CoreInterrupts(val hasBeu: Boolean)(implicit p: Parameters) extends TileInterrupts()(p) {
@@ -344,7 +363,52 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   val ctrl_killd = Wire(Bool())
   val id_npc = (ibuf.io.pc.asSInt + ImmGen(IMM_UJ, id_inst(0))).asUInt
 
-  val csr = Module(new CSRFile(perfEvents, coreParams.customCSRs.decls, tile.roccCSRs.flatten, tile.rocketParams.beuAddr.isDefined))
+  val csr = Module(new CSRFile(perfEvents, coreParams.customCSRs.decls, tile.roccCSRs.flatten, tile.rocketParams.beuAddr.isDefined, rocketParams.useRoCCFaultIntercept))
+
+  // ── RoCCFaultIntercept: transparent redirect of faulty instructions to shared RoCC bank ──
+  // Placed after csr module instantiation so csr.io.mfaultmask is accessible.
+  // Chisel last-connect semantics ensure the when() override of id_ctrl fields is respected
+  // even though id_ctrl was decoded earlier in lexical order.
+  if (rocketParams.useRoCCFaultIntercept) {
+    // Registered copy of mfaultmask — avoids combinational path through CSR file at ID stage.
+    // Bit 0 = ALU faulty, Bit 1 = MUL faulty, Bit 2 = DIV faulty.
+    val mfaultmask_reg = RegNext(csr.io.mfaultmask, 0.U(xLen.W))
+
+    // Classify PURELY from raw instruction bits — never from id_ctrl fields that we
+    // also drive in the when() block below.  Mixing reads and writes of the same id_ctrl
+    // field in the same combinational fan-in would create a combinational cycle.
+    //
+    // R-type integer opcode = 0110011.  M-extension: funct7 = 0000001.
+    val id_raw_opcode = id_inst(0)(6, 0)
+    val id_raw_funct7 = id_inst(0)(31, 25)
+    val id_raw_funct3 = id_inst(0)(14, 12)
+    val id_is_Rtype   = (id_raw_opcode === "b0110011".U)
+    val id_is_M_ext   = id_is_Rtype && (id_raw_funct7 === "b0000001".U)
+
+    val id_is_alu_intercept = id_is_Rtype && !id_is_M_ext  // ADD/SUB/XOR/OR/AND/SLL/SRL/SRA
+    val id_is_mul_intercept = id_is_M_ext && !id_raw_funct3(2)  // MUL/MULH/MULHU/MULHSU
+    val id_is_div_intercept = id_is_M_ext &&  id_raw_funct3(2)  // DIV/DIVU/REM/REMU
+
+    val id_intercept_as_rocc =
+      (mfaultmask_reg(0) && id_is_alu_intercept) ||
+      (mfaultmask_reg(1) && id_is_mul_intercept) ||
+      (mfaultmask_reg(2) && id_is_div_intercept)
+
+    // Override ctrl signals: redirect to RoCC interface.
+    // Set ALU to passthrough rs1 (sel_alu2=A2_ZERO, alu_fn=FN_ADD) so that
+    // wb_reg_wdata = rs1, which becomes rocc.cmd.bits.rs1 at writeback.
+    when (id_intercept_as_rocc) {
+      id_ctrl.rocc    := true.B
+      id_ctrl.mul     := false.B  // prevent MulDiv unit from consuming this request
+      id_ctrl.div     := false.B
+      id_ctrl.wxd     := true.B   // intercepted instruction always writes rd
+      id_ctrl.sel_alu1 := A1_RS1
+      id_ctrl.sel_alu2 := A2_ZERO
+      id_ctrl.alu_fn   := FN_ADD
+      id_ctrl.alu_dw   := DW_XPR
+    }
+  }
+
   val id_csr_en = id_ctrl.csr.isOneOf(CSR.S, CSR.C, CSR.W)
   val id_system_insn = id_ctrl.csr === CSR.I
   val id_csr_ren = id_ctrl.csr.isOneOf(CSR.S, CSR.C) && id_expanded_inst(0).rs1 === 0.U
@@ -514,6 +578,44 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   alu.io.in2 := ex_op2.asUInt
   alu.io.in1 := ex_op1.asUInt
 
+  // Backup ALU for redundancy (cold spare - clock gated when not in use)
+  val use_backup_alu = if (rocketParams.useBackupALU) {
+    // Find the redundancy CSR in the custom CSR vector (address 0x7C0)
+    val redundancy_csr_idx = coreParams.customCSRs.decls.indexWhere(_.id == 0x7C0)
+    if (redundancy_csr_idx >= 0) {
+      csr.io.customCSRs(redundancy_csr_idx).value(0)
+    } else {
+      false.B
+    }
+  } else {
+    false.B
+  }
+
+  val (alu_backup_out, alu_backup_cmp_out, alu_backup_adder_out) = if (rocketParams.useBackupALU) {
+    val alu_backup = Module(new ALU)
+
+    // Clock gating: only clock backup when it's active
+    val backup_clock_enable = use_backup_alu
+    val backup_clock = (clock.asBool && backup_clock_enable).asClock
+
+    // Conditionally drive inputs (0 when inactive to prevent unnecessary switching)
+    withClock(backup_clock) {
+      alu_backup.io.dw := Mux(use_backup_alu, ex_ctrl.alu_dw, DontCare)
+      alu_backup.io.fn := Mux(use_backup_alu, ex_ctrl.alu_fn, DontCare)
+      alu_backup.io.in2 := Mux(use_backup_alu, ex_op2.asUInt, 0.U)
+      alu_backup.io.in1 := Mux(use_backup_alu, ex_op1.asUInt, 0.U)
+    }
+
+    (alu_backup.io.out, alu_backup.io.cmp_out, alu_backup.io.adder_out)
+  } else {
+    (0.U(xLen.W), false.B, 0.U(xLen.W))  // Dummy values when backup not enabled
+  }
+
+  // Select between primary and backup ALU outputs
+  val alu_out = Mux(use_backup_alu, alu_backup_out, alu.io.out)
+  val alu_cmp_out = Mux(use_backup_alu, alu_backup_cmp_out, alu.io.cmp_out)
+  val alu_adder_out = Mux(use_backup_alu, alu_backup_adder_out, alu.io.adder_out)
+
   // multiplier and divider
   val div = Module(new MulDiv(if (pipelinedMul) mulDivParams.copy(mulUnroll = 0) else mulDivParams, width = xLen))
   div.io.req.valid := ex_reg_valid && ex_ctrl.div
@@ -527,6 +629,52 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
     m.io.req.valid := ex_reg_valid && ex_ctrl.mul
     m.io.req.bits := div.io.req.bits
     m
+  }
+
+  // Backup MulDiv for redundancy (cold spare - clock gated when not in use)
+  val use_backup_muldiv = if (rocketParams.useBackupMulDiv) {
+    // Find the redundancy CSR in the custom CSR vector (address 0x7C0)
+    val redundancy_csr_idx = coreParams.customCSRs.decls.indexWhere(_.id == 0x7C0)
+    if (redundancy_csr_idx >= 0) {
+      csr.io.customCSRs(redundancy_csr_idx).value(1)
+    } else {
+      false.B
+    }
+  } else {
+    false.B
+  }
+
+  val (div_backup, mul_backup) = if (rocketParams.useBackupMulDiv) {
+    val div_b = Module(new MulDiv(if (pipelinedMul) mulDivParams.copy(mulUnroll = 0) else mulDivParams, width = xLen))
+
+    // Clock gating: only clock backup when it's active
+    val backup_clock_enable = use_backup_muldiv
+    val backup_clock = (clock.asBool && backup_clock_enable).asClock
+
+    // Conditionally drive inputs
+    withClock(backup_clock) {
+      div_b.io.req.valid := Mux(use_backup_muldiv, ex_reg_valid && ex_ctrl.div, false.B)
+      div_b.io.req.bits.dw := Mux(use_backup_muldiv, ex_ctrl.alu_dw, DontCare)
+      div_b.io.req.bits.fn := Mux(use_backup_muldiv, ex_ctrl.alu_fn, DontCare)
+      div_b.io.req.bits.in1 := Mux(use_backup_muldiv, ex_rs(0), 0.U)
+      div_b.io.req.bits.in2 := Mux(use_backup_muldiv, ex_rs(1), 0.U)
+      div_b.io.req.bits.tag := Mux(use_backup_muldiv, ex_waddr, 0.U)
+      // Kill signal will be set later (same as primary div)
+      div_b.io.kill := false.B
+    }
+
+    val mul_b = pipelinedMul.option {
+      val m_b = Module(new PipelinedMultiplier(xLen, 2))
+      withClock(backup_clock) {
+        m_b.io.req.valid := Mux(use_backup_muldiv, ex_reg_valid && ex_ctrl.mul, false.B)
+        m_b.io.req.bits := Mux(use_backup_muldiv, div_b.io.req.bits, 0.U.asTypeOf(div_b.io.req.bits))
+      }
+      m_b
+    }
+
+    (Some(div_b), mul_b)
+  } else {
+    (None, None)
   }
 
   ex_reg_valid := !ctrl_killd
@@ -663,8 +811,8 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
     mem_reg_hls_or_dv := io.dmem.req.bits.dv
     mem_reg_pc := ex_reg_pc
     // IDecode ensured they are 1H
-    mem_reg_wdata := Mux(ex_reg_set_vconfig, ex_new_vl.getOrElse(alu.io.out), alu.io.out)
-    mem_br_taken := alu.io.cmp_out
+    mem_reg_wdata := Mux(ex_reg_set_vconfig, ex_new_vl.getOrElse(alu_out), alu_out)
+    mem_br_taken := alu_cmp_out
 
 
     when (ex_ctrl.rxs2 && (ex_ctrl.mem || ex_ctrl.rocc || ex_sfence)) {
@@ -706,6 +854,9 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   val replay_mem  = dcache_kill_mem || mem_reg_replay || fpu_kill_mem || vec_kill_mem || vec_kill_all
   val killm_common = dcache_kill_mem || take_pc_wb || mem_reg_xcpt || !mem_reg_valid
   div.io.kill := killm_common && RegNext(div.io.req.fire)
+  if (rocketParams.useBackupMulDiv) {
+    div_backup.get.io.kill := killm_common && RegNext(div_backup.get.io.req.fire)
+  }
   val ctrl_killm = killm_common || mem_xcpt || fpu_kill_mem || vec_kill_mem
 
   // writeback stage
@@ -789,10 +940,30 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   val ll_wen = WireInit(ll_arb.io.out.fire)
   ll_arb.io.out.ready := !wb_wxd
 
-  div.io.resp.ready := ll_arb.io.in(0).ready
-  ll_arb.io.in(0).valid := div.io.resp.valid
-  ll_arb.io.in(0).bits.data := div.io.resp.bits.data
-  ll_arb.io.in(0).bits.tag := div.io.resp.bits.tag
+  // Mux between primary and backup MulDiv responses
+  val div_resp_valid = if (rocketParams.useBackupMulDiv) {
+    Mux(use_backup_muldiv, div_backup.get.io.resp.valid, div.io.resp.valid)
+  } else {
+    div.io.resp.valid
+  }
+  val div_resp_data = if (rocketParams.useBackupMulDiv) {
+    Mux(use_backup_muldiv, div_backup.get.io.resp.bits.data, div.io.resp.bits.data)
+  } else {
+    div.io.resp.bits.data
+  }
+  val div_resp_tag = if (rocketParams.useBackupMulDiv) {
+    Mux(use_backup_muldiv, div_backup.get.io.resp.bits.tag, div.io.resp.bits.tag)
+  } else {
+    div.io.resp.bits.tag
+  }
+
+  div.io.resp.ready := ll_arb.io.in(0).ready && !use_backup_muldiv
+  if (rocketParams.useBackupMulDiv) {
+    div_backup.get.io.resp.ready := ll_arb.io.in(0).ready && use_backup_muldiv
+  }
+  ll_arb.io.in(0).valid := div_resp_valid
+  ll_arb.io.in(0).bits.data := div_resp_data
+  ll_arb.io.in(0).bits.tag := div_resp_tag
 
   if (usingRoCC) {
     io.rocc.resp.ready := ll_arb.io.in(1).ready
@@ -824,10 +995,20 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   val wb_wen = wb_valid && wb_ctrl.wxd
   val rf_wen = wb_wen || ll_wen
   val rf_waddr = Mux(ll_wen, ll_waddr, wb_waddr)
+
+  // Mux between primary and backup pipelined multiplier
+  val mul_resp_data = if (rocketParams.useBackupMulDiv && pipelinedMul) {
+    Mux(use_backup_muldiv,
+      mul_backup.map(_.io.resp.bits.data).getOrElse(wb_reg_wdata),
+      mul.map(_.io.resp.bits.data).getOrElse(wb_reg_wdata))
+  } else {
+    mul.map(_.io.resp.bits.data).getOrElse(wb_reg_wdata)
+  }
+
   val rf_wdata = Mux(dmem_resp_valid && dmem_resp_xpu, io.dmem.resp.bits.data(xLen-1, 0),
                  Mux(ll_wen, ll_wdata,
                  Mux(wb_ctrl.csr =/= CSR.N, csr.io.rw.rdata,
-                 Mux(wb_ctrl.mul, mul.map(_.io.resp.bits.data).getOrElse(wb_reg_wdata),
+                 Mux(wb_ctrl.mul, mul_resp_data,
                  wb_reg_wdata))))
   when (rf_wen) { rf.write(rf_waddr, rf_wdata) }
 
@@ -1164,7 +1345,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   io.dmem.req.bits.size := ex_reg_mem_size
   io.dmem.req.bits.signed := !Mux(ex_reg_hls, ex_reg_inst(20), ex_reg_inst(14))
   io.dmem.req.bits.phys := false.B
-  io.dmem.req.bits.addr := encodeVirtualAddress(ex_rs(0), alu.io.adder_out)
+  io.dmem.req.bits.addr := encodeVirtualAddress(ex_rs(0), alu_adder_out)
   io.dmem.req.bits.idx.foreach(_ := io.dmem.req.bits.addr)
   io.dmem.req.bits.dprv := Mux(ex_reg_hls, csr.io.hstatus.spvp, csr.io.status.dprv)
   io.dmem.req.bits.dv := ex_reg_hls || csr.io.status.dv
@@ -1182,11 +1363,58 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   // don't let D$ go to sleep if we're probably going to use it soon
   io.dmem.keep_clock_enabled := ibuf.io.inst(0).valid && id_ctrl.mem && !csr.io.csr_stall
 
+  // ── RoCCFaultIntercept: for intercepted instructions, synthesize a CUSTOM1 RoCCInstruction ──
+  // An intercepted instruction has wb_ctrl.rocc=1 but a non-custom opcode (set at ID stage above).
+  // We detect it by checking the raw instruction opcode, then build a synthetic RoCCInstruction
+  // with the correct funct7 encoding for the shared bank.
+  val wb_is_intercepted = WireInit(false.B)
+  val wb_synthetic_inst = Wire(new RoCCInstruction())
+  wb_synthetic_inst := DontCare
+  if (rocketParams.useRoCCFaultIntercept) {
+    val wb_opcode = wb_reg_inst(6,0)
+    val wb_is_custom = (wb_opcode === "b0001011".U) || (wb_opcode === "b0101011".U) ||
+                       (wb_opcode === "b1011011".U) || (wb_opcode === "b1111011".U)
+    wb_is_intercepted := wb_ctrl.rocc && !wb_is_custom
+
+    val wb_funct3   = wb_reg_inst(14,12)
+    val wb_funct7   = wb_reg_inst(31,25)
+    val wb_is_M_ext = wb_funct7(0)  // M-extension instructions have funct7[0]=1
+
+    // Translate standard RISC-V encoding → shared bank fn field
+    // ALU fn: ADD=0, SUB=10, XOR=4, OR=6, AND=7
+    // MUL fn: MUL=16, MULH=17, MULHSU=19, MULHU=18
+    // DIV fn: DIV=20, DIVU=21, REM=22, REMU=23
+    val wb_intercept_fn = MuxLookup(Cat(wb_is_M_ext, wb_funct3), 0.U(7.W))(Seq(
+      Cat(false.B, "b000".U(3.W)) -> Mux(wb_funct7(5), 10.U(7.W), 0.U(7.W)),  // SUB=10 / ADD=0
+      Cat(false.B, "b100".U(3.W)) -> 4.U(7.W),   // XOR
+      Cat(false.B, "b110".U(3.W)) -> 6.U(7.W),   // OR
+      Cat(false.B, "b111".U(3.W)) -> 7.U(7.W),   // AND
+      Cat(true.B,  "b000".U(3.W)) -> 16.U(7.W),  // MUL
+      Cat(true.B,  "b001".U(3.W)) -> 17.U(7.W),  // MULH
+      Cat(true.B,  "b010".U(3.W)) -> 19.U(7.W),  // MULHSU
+      Cat(true.B,  "b011".U(3.W)) -> 18.U(7.W),  // MULHU
+      Cat(true.B,  "b100".U(3.W)) -> 20.U(7.W),  // DIV
+      Cat(true.B,  "b101".U(3.W)) -> 21.U(7.W),  // DIVU
+      Cat(true.B,  "b110".U(3.W)) -> 22.U(7.W),  // REM
+      Cat(true.B,  "b111".U(3.W)) -> 23.U(7.W),  // REMU
+    ))
+    when (wb_is_intercepted) {
+      wb_synthetic_inst.funct  := wb_intercept_fn
+      wb_synthetic_inst.rs2    := wb_reg_inst(24,20)
+      wb_synthetic_inst.rs1    := wb_reg_inst(19,15)
+      wb_synthetic_inst.xd     := wb_reg_inst(11,7).orR  // has dest iff rd != x0
+      wb_synthetic_inst.xs2    := true.B
+      wb_synthetic_inst.xs1    := true.B
+      wb_synthetic_inst.rd     := wb_reg_inst(11,7)
+      wb_synthetic_inst.opcode := "b0101011".U  // CUSTOM1 — routes to RoCCProxyStub
+    }
+  }
   io.rocc.cmd.valid := wb_reg_valid && wb_ctrl.rocc && !replay_wb_common
   io.rocc.exception := wb_xcpt && csr.io.status.xs.orR
   io.rocc.cmd.bits.status := csr.io.status
-  io.rocc.cmd.bits.inst := wb_reg_inst.asTypeOf(new RoCCInstruction())
-  io.rocc.cmd.bits.rs1 := wb_reg_wdata
+  io.rocc.cmd.bits.inst := Mux(wb_is_intercepted, wb_synthetic_inst,
+                                wb_reg_inst.asTypeOf(new RoCCInstruction()))
+  io.rocc.cmd.bits.rs1 := wb_reg_wdata  // for intercepted insts: ALU passthrough = rs1
   io.rocc.cmd.bits.rs2 := wb_reg_rs2
 
   // gate the clock

@@ -10,6 +10,145 @@ import freechips.rocketchip.subsystem.{TilesLocated, NumTiles, HierarchicalLocat
 import freechips.rocketchip.tile.{RocketTileParams, RocketTileBoundaryBufferParams, FPUParams}
 import freechips.rocketchip.util.{RationalDirection, Flexible}
 import scala.reflect.ClassTag
+// All the user-level bells and whistles
+class WithNCustomHugeCores(
+  n: Int,
+  location: HierarchicalLocation,
+  crossing: RocketCrossingParams,
+  mulUnroll: Int,
+  dcacheSets: Int,
+  dcacheWays: Int,
+  icacheSets: Int,
+  icacheWays: Int,
+  fpulatency: Int,
+  intToFpLatency: Int,
+  fpmuLatency: Int,
+  nBTBEntries: Int,
+  nMatchBits: Int,
+  nPages: Int,
+  nRAS: Int,
+  nBTHEntries: Int,
+  counterLength: Int,
+  historyLength: Int,
+  historyBits: Int
+) extends Config((site, here, up) => {
+  case TilesLocated(`location`) => {
+    val prev = up(TilesLocated(`location`), site)
+    val idOffset = up(NumTiles)
+
+    val coreParams = RocketCoreParams(
+      mulDiv = Some(MulDivParams(
+        mulUnroll = mulUnroll,
+        mulEarlyOut = true,
+        divEarlyOut = true
+      )),
+      useZba = true,
+      useZbb = true,
+      useZbs = true,
+      nPMPs = 8,
+      fpu = Some(FPUParams(
+        minFLen = 16,
+        sfmaLatency = fpulatency,
+        dfmaLatency = fpulatency,
+        ifpuLatency = intToFpLatency,
+        fpmuLatency = fpmuLatency
+      ))
+    )
+
+    val tileBtb = Some(BTBParams(
+      nEntries = nBTBEntries,
+      nMatchBits = nMatchBits,
+      nPages = nPages,
+      nRAS = nRAS,
+      bhtParams = Some(BHTParams(
+        nEntries = nBTHEntries,
+        counterLength = counterLength,
+        historyLength = historyLength,
+        historyBits = historyBits
+      ))
+    ))
+
+    val tileDcache = Some(DCacheParams(
+      nSets = dcacheSets,
+      nWays = dcacheWays,
+      rowBits = site(SystemBusKey).beatBits,
+      nMSHRs = 0,
+      blockBytes = site(CacheBlockBytes)
+    ))
+
+    val tileIcache = Some(ICacheParams(
+      nSets = icacheSets,
+      nWays = icacheWays,
+      rowBits = site(SystemBusKey).beatBits,
+      blockBytes = site(CacheBlockBytes)
+    ))
+
+    val big = RocketTileParams(
+      core = coreParams,
+      btb = tileBtb,
+      dcache = tileDcache,
+      icache = tileIcache
+    )
+
+    List.tabulate(n)(i =>
+      RocketTileAttachParams(
+        big.copy(tileId = i + idOffset),
+        crossing
+      )
+    ) ++ prev
+  }
+
+  case NumTiles => up(NumTiles) + n
+}) {
+  def this(
+    n: Int = 1,
+    location: HierarchicalLocation = InSubsystem,
+    mulUnroll: Int = 8,
+    dcacheSets: Int = 64,
+    dcacheWays: Int = 8,
+    icacheSets: Int = 64,
+    icacheWays: Int = 8,
+    fpulatency: Int = 4,
+    intToFpLatency: Int = 2,
+    fpmuLatency: Int = 2,
+    nBTBEntries: Int = 28,
+    nMatchBits: Int = 14,
+    nPages: Int = 6,
+    nRAS: Int = 6,
+    nBTHEntries: Int = 512,
+    counterLength: Int = 1,
+    historyLength: Int = 8,
+    historyBits: Int = 3
+  ) = this(
+    n = n,
+    location = location,
+    crossing = RocketCrossingParams(
+      master = HierarchicalElementMasterPortParams.locationDefault(location),
+      slave = HierarchicalElementSlavePortParams.locationDefault(location),
+      mmioBaseAddressPrefixWhere = location match {
+        case InSubsystem         => CBUS
+        case InCluster(clusterId) => CCBUS(clusterId)
+      }
+    ),
+    mulUnroll = mulUnroll,
+    dcacheSets = dcacheSets,
+    dcacheWays = dcacheWays,
+    icacheSets = icacheSets,
+    icacheWays = icacheWays,
+    fpulatency = fpulatency,
+    intToFpLatency = intToFpLatency,
+    fpmuLatency = fpmuLatency,
+    nBTBEntries = nBTBEntries,
+    nMatchBits = nMatchBits,
+    nPages = nPages,
+    nRAS = nRAS,
+    nBTHEntries = nBTHEntries,
+    counterLength = counterLength,
+    historyLength = historyLength,
+    historyBits = historyBits
+  )
+}
+
 
 // All the user-level bells and whistles
 class WithNHugeCores(

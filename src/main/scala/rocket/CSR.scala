@@ -378,12 +378,14 @@ class CSRFile(
   perfEventSets: EventSets = new EventSets(Seq()),
   customCSRs: Seq[CustomCSR] = Nil,
   roccCSRs: Seq[CustomCSR] = Nil,
-  hasBeu: Boolean = false)(implicit p: Parameters)
+  hasBeu: Boolean = false,
+  useRoCCFaultIntercept: Boolean = false)(implicit p: Parameters)
     extends CoreModule()(p)
     with HasCoreParameters {
   val io = IO(new CSRFileIO(hasBeu) {
     val customCSRs = Vec(CSRFile.this.customCSRs.size, new CustomCSRIO)
     val roccCSRs = Vec(CSRFile.this.roccCSRs.size, new CustomCSRIO)
+    val mfaultmask = Output(UInt(xLen.W))  // RoCCFaultIntercept: mfaultmask CSR value (0 if disabled)
   })
 
   io.rw_stall := false.B
@@ -507,6 +509,8 @@ class CSRFile(
   val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
   val reg_mscratch = Reg(Bits(xLen.W))
+  // RoCCFaultIntercept: per-unit fault mask register (M-mode CSR 0x7C0)
+  val reg_mfaultmask = if (useRoCCFaultIntercept) Some(RegInit(0.U(xLen.W))) else None
   val mtvecWidth = paddrBits min xLen
   val reg_mtvec = mtvecInit match {
     case Some(addr) => RegInit(addr.U(mtvecWidth.W))
@@ -629,6 +633,7 @@ class CSRFile(
   io.mcontext := reg_mcontext.getOrElse(0.U)
   io.scontext := reg_scontext.getOrElse(0.U)
   io.fiom := (reg_mstatus.prv < PRV.M.U && reg_menvcfg.fiom) || (reg_mstatus.prv < PRV.S.U && reg_senvcfg.fiom) || (reg_mstatus.v && reg_henvcfg.fiom)
+  io.mfaultmask := reg_mfaultmask.getOrElse(0.U(xLen.W))
   io.pmp := reg_pmp.map(PMP(_))
 
   val isaMaskString =
@@ -665,6 +670,9 @@ class CSRFile(
     CSRs.mtval -> reg_mtval.sextTo(xLen),
     CSRs.mcause -> reg_mcause,
     CSRs.mhartid -> io.hartid)
+
+  // RoCCFaultIntercept: add mfaultmask to CSR address space when feature is enabled
+  reg_mfaultmask.foreach { r => read_mapping += 0x7C0 -> r }
 
   val debug_csrs = if (!usingDebug) LinkedHashMap() else LinkedHashMap[Int,Bits](
     CSRs.dcsr -> reg_dcsr.asUInt,
@@ -1286,6 +1294,8 @@ class CSRFile(
       when (decoded_addr(CSRs.mtvec))  { reg_mtvec := wdata }
     when (decoded_addr(CSRs.mcause))   { reg_mcause := wdata & ((BigInt(1) << (xLen-1)) + (BigInt(1) << whichInterrupt.getWidth) - 1).U }
     when (decoded_addr(CSRs.mtval))    { reg_mtval := wdata }
+    // RoCCFaultIntercept: write mfaultmask (bits [2:0] = ALU/MUL/DIV fault flags)
+    reg_mfaultmask.foreach { r => when (decoded_addr(0x7C0)) { r := wdata & 7.U } }
 
     if (usingNMI) {
       val new_mnstatus = wdata.asTypeOf(new MNStatus())
